@@ -37,6 +37,16 @@ class _LexState(str, Enum):
     SKIP_LINE = "SKIP_LINE"
 
 
+_PAYLOAD_STATES = frozenset(
+    {
+        _LexState.IN_PAYLOAD,
+        _LexState.PAYLOAD_STRING,
+        _LexState.PAYLOAD_ESCAPE,
+        _LexState.PAYLOAD_UNICODE,
+    }
+)
+
+
 def parse_formatted_tonnage(raw_value: str) -> float:
     """Parse optional thousands-separated decimal tonnage (e.g. '1,250.50') strictly."""
     cleaned = raw_value.strip()
@@ -264,8 +274,9 @@ class IncrementalKvBlockScanner:
 
     def feed_segment(self, segment: DecodedSegment) -> list[LexToken]:
         tokens: list[LexToken] = []
+        step_span = self._step_span
         for span in segment.spans:
-            self._step_span(span, tokens)
+            step_span(span, tokens)
         return tokens
 
     def finish(self) -> list[LexToken]:
@@ -302,6 +313,11 @@ class IncrementalKvBlockScanner:
             ch = "\n"
 
         st = self._state
+        # Fast dispatch for the nested PAYLOAD state family: these characters otherwise
+        # traverse every KV state branch before reaching the payload handler.
+        if st in _PAYLOAD_STATES:
+            self._step_payload_char(ch, span, tokens)
+            return
         if st == _LexState.LINE_START:
             if ch in (" ", "\t", "\n"):
                 return

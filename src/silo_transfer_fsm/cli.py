@@ -6,8 +6,10 @@ import argparse
 import json
 import os
 import random
+import resource
 import sys
 import tempfile
+import threading
 import time
 import tracemalloc
 from pathlib import Path
@@ -47,6 +49,9 @@ def _build_demo_stream_bytes() -> bytes:
         '  operator_note="东区一号仓倒仓至二号仓\\n含水率复核"\n'
         "}\n"
         "END_TRANSFER\n"
+        # Exact original-order retry (same gate payload including dust_suppressor):
+        # must return the original receipt and never deduct again, even though S-02
+        # has already absorbed the first transfer.
         "BEGIN_TRANSFER\n"
         "CMD=TRANSFER_GRAIN\n"
         "ORDER_ID=TRF-DEMO-01\n"
@@ -57,6 +62,24 @@ def _build_demo_stream_bytes() -> bytes:
         'GRAIN_TYPE="优质白小麦🌾"\n'
         "TONNAGE=1,150.50\n"
         "POLICY_VER=1\n"
+        "PAYLOAD{\n"
+        '  route_chain={elevator="ELEV-N1", gate_valves=["V-101","V-102"], dust_suppressor=true},\n'
+        "  moisture_pct=12.4,\n"
+        '  operator_note="东区一号仓倒仓至二号仓\\n含水率复核"\n'
+        "}\n"
+        "END_TRANSFER\n"
+        # Same order number and idempotency key but a CHANGED gate payload: isolate.
+        "BEGIN_TRANSFER\n"
+        "CMD=TRANSFER_GRAIN\n"
+        "ORDER_ID=TRF-DEMO-01\n"
+        "IDEMPOTENCY_KEY=idem-demo-01\n"
+        "CONVEYOR=BELT-01\n"
+        "SRC_SILO=S-01\n"
+        "DST_SILO=S-02\n"
+        'GRAIN_TYPE="优质白小麦🌾"\n'
+        "TONNAGE=1,150.50\n"
+        "POLICY_VER=1\n"
+        "PAYLOAD{moisture_pct=13.9, gate_valves=[\"V-101\",\"V-999\"]}\n"
         "END_TRANSFER\n"
         "BEGIN_TRANSFER\n"
         "CMD=TRANSFER_GRAIN\n"
@@ -136,6 +159,17 @@ def run_demo(data_dir: Path) -> dict[str, Any]:
             flush_res = coord.flush_session("shift-night-02")
             quarantined.extend(flush_res.quarantined)
 
+            # Receipt ownership adjudication after a shift handover/reconnect: the day
+            # shift's receipts are claimable by its own session; a foreign handover session
+            # that tries to claim them is denied by the system.
+            day_receipts = coord.list_session_receipts("shift-day-01")
+            coord.open_session("shift-handover-03", shift_name="HANDOVER-SHIFT")
+            foreign = coord.list_session_receipts("shift-handover-03")
+            day_dispatch_ids = [r["dispatch_id"] for r in day_receipts["receipts"]]
+            foreign_claim = coord.claim_receipts("shift-handover-03", dispatch_ids=day_dispatch_ids)
+            day_claim = coord.claim_receipts("shift-day-01")
+            shift_recon = coord.list_shift_receipts("DAY-SHIFT")
+
             return {
                 "ok": True,
                 "mode": "demo",
@@ -146,72 +180,220 @@ def run_demo(data_dir: Path) -> dict[str, Any]:
                 "revoked_on_policy_upgrade": [t.to_dict() for t in revoked_upgrade],
                 "policy_upgraded_to": pol_v2.version,
                 "policy_rolled_back_to": pol_v1.version,
+                "receipt_adjudication": {
+                    "day_session_id": "shift-day-01",
+                    "day_receipt_count": day_receipts["count"],
+                    "day_claim_claimed": day_claim["claimed_count"],
+                    "foreign_session_id": "shift-handover-03",
+                    "foreign_owned_receipt_count": foreign["count"],
+                    "foreign_claim_denied": foreign_claim["denied_count"],
+                    "foreign_claim_reasons": [d["reason"] for d in foreign_claim["denied"]],
+                    "day_shift_reconciled_receipts": shift_recon["count"],
+                },
                 "final_silos": coord.list_silos_with_limits(),
             }
         finally:
             coord.close()
 
 
+def _build_bench_frames(count: int) -> list[bytes]:
+    frames: list[bytes] = []
+    for idx in range(count):
+        if idx % 3 == 0:
+            block = (
+                f"BEGIN_TRANSFER\nCMD=QUERY_LEVEL\nORDER_ID=Q-{idx:05d}\n"
+                f"SILO_ID=S-01\nEND_TRANSFER\n"
+            )
+        else:
+            src = "S-01" if idx % 2 == 0 else "S-02"
+            dst = "S-02" if src == "S-01" else "S-01"
+            block = (
+                f"BEGIN_TRANSFER\nCMD=TRANSFER_GRAIN\nORDER_ID=B-{idx:05d}\n"
+                f"IDEMPOTENCY_KEY=idem-b-{idx:05d}\nCONVEYOR=BELT-01\n"
+                f"SRC_SILO={src}\nDST_SILO={dst}\nGRAIN_TYPE=\"优质白小麦🌾\"\n"
+                f"TONNAGE=12.50\nPOLICY_VER=1\n"
+                f'PAYLOAD{{seq={idx}, gate=["V-1","V-2"], ok=true}}\n'
+                f"END_TRANSFER\n"
+            )
+        frames.append(block.encode("utf-8"))
+    return frames
+
+
+def _run_bench_pass(
+    coord: SiloTransferCoordinator,
+    frames: list[bytes],
+    *,
+    collect_latency: bool,
+) -> dict[str, Any]:
+    latencies_ms: list[float] = []
+    total_bytes = 0
+    early_total = 0
+    commit_total = 0
+    t0 = time.perf_counter()
+    for idx, frame_bytes in enumerate(frames):
+        f_start = time.perf_counter() if collect_latency else 0.0
+        split_pt = max(1, (idx % 13) + 1)
+        for pos in range(0, len(frame_bytes), split_pt):
+            res = coord.feed_bytes("bench-stream", frame_bytes[pos : pos + split_pt])
+            total_bytes += res.bytes_consumed
+            early_total += len(res.early_queries)
+            commit_total += len(res.dispatches)
+        if collect_latency:
+            latencies_ms.append((time.perf_counter() - f_start) * 1000.0)
+    elapsed_s = max(1e-6, time.perf_counter() - t0)
+    p95 = 0.0
+    if latencies_ms:
+        latencies_ms.sort()
+        p95_idx = min(len(latencies_ms) - 1, int(len(latencies_ms) * 0.95))
+        p95 = round(latencies_ms[p95_idx], 4)
+    return {
+        "elapsed_seconds": round(elapsed_s, 4),
+        "throughput_frames_per_sec": round(len(frames) / elapsed_s, 2),
+        "p95_frame_latency_ms": p95,
+        "total_bytes": total_bytes,
+        "early_queries": early_total,
+        "committed_dispatches": commit_total,
+    }
+
+
 def run_bench(items: int, data_dir: Path) -> dict[str, Any]:
     count = max(20, int(items))
+    frames = _build_bench_frames(count)
     with tempfile.TemporaryDirectory(prefix="silo_bench_", dir=str(data_dir)) as tmp:
+        # Timing/latency pass runs WITHOUT tracemalloc so the profiler's allocation hooks
+        # do not distort throughput and P95; the memory peak is measured in a dedicated
+        # instrumented pass below (same workload and chunk plan).
         coord = SiloTransferCoordinator(Path(tmp) / "bench.db")
         try:
             coord.open_session("bench-stream", shift_name="BENCH")
-            frames: list[bytes] = []
-            for idx in range(count):
-                if idx % 3 == 0:
-                    block = (
-                        f"BEGIN_TRANSFER\nCMD=QUERY_LEVEL\nORDER_ID=Q-{idx:05d}\n"
-                        f"SILO_ID=S-01\nEND_TRANSFER\n"
-                    )
-                else:
-                    src = "S-01" if idx % 2 == 0 else "S-02"
-                    dst = "S-02" if src == "S-01" else "S-01"
-                    block = (
-                        f"BEGIN_TRANSFER\nCMD=TRANSFER_GRAIN\nORDER_ID=B-{idx:05d}\n"
-                        f"IDEMPOTENCY_KEY=idem-b-{idx:05d}\nCONVEYOR=BELT-01\n"
-                        f"SRC_SILO={src}\nDST_SILO={dst}\nGRAIN_TYPE=\"优质白小麦🌾\"\n"
-                        f"TONNAGE=12.50\nPOLICY_VER=1\n"
-                        f'PAYLOAD{{seq={idx}, gate=["V-1","V-2"], ok=true}}\n'
-                        f"END_TRANSFER\n"
-                    )
-                frames.append(block.encode("utf-8"))
+            timed = _run_bench_pass(coord, frames, collect_latency=True)
+        finally:
+            coord.close()
 
+        peak_bytes = 0
+        mem_coord = SiloTransferCoordinator(Path(tmp) / "bench_mem.db")
+        try:
+            mem_coord.open_session("bench-stream", shift_name="BENCH")
             tracemalloc.start()
-            latencies_ms: list[float] = []
-            total_bytes = 0
-            early_total = 0
-            commit_total = 0
-            t0 = time.perf_counter()
-
-            for idx, frame_bytes in enumerate(frames):
-                f_start = time.perf_counter()
-                split_pt = max(1, (idx % 13) + 1)
-                for pos in range(0, len(frame_bytes), split_pt):
-                    res = coord.feed_bytes("bench-stream", frame_bytes[pos : pos + split_pt])
-                    total_bytes += res.bytes_consumed
-                    early_total += len(res.early_queries)
-                    commit_total += len(res.dispatches)
-                latencies_ms.append((time.perf_counter() - f_start) * 1000.0)
-
-            elapsed_s = max(1e-6, time.perf_counter() - t0)
+            _run_bench_pass(mem_coord, frames, collect_latency=False)
             _, peak_bytes = tracemalloc.get_traced_memory()
             tracemalloc.stop()
+        finally:
+            mem_coord.close()
 
-            latencies_ms.sort()
-            p95_idx = min(len(latencies_ms) - 1, int(len(latencies_ms) * 0.95))
+        return {
+            "ok": True,
+            "mode": "bench",
+            "items": count,
+            "total_bytes": timed["total_bytes"],
+            "early_queries": timed["early_queries"],
+            "committed_dispatches": timed["committed_dispatches"],
+            "elapsed_seconds": timed["elapsed_seconds"],
+            "throughput_frames_per_sec": timed["throughput_frames_per_sec"],
+            "p95_frame_latency_ms": timed["p95_frame_latency_ms"],
+            "peak_memory_kb": round(peak_bytes / 1024.0, 2),
+        }
+
+
+def _concurrent_frame_bytes(idx: int) -> bytes:
+    if idx % 3 == 0:
+        return (
+            f"BEGIN_TRANSFER\nCMD=QUERY_LEVEL\nORDER_ID=Q-{idx:07d}\n"
+            f"SILO_ID=S-01\nEND_TRANSFER\n"
+        ).encode("utf-8")
+    src = "S-01" if idx % 2 == 0 else "S-02"
+    dst = "S-02" if src == "S-01" else "S-01"
+    return (
+        f"BEGIN_TRANSFER\nCMD=TRANSFER_GRAIN\nORDER_ID=B-{idx:07d}\n"
+        f"IDEMPOTENCY_KEY=idem-b-{idx:07d}\nCONVEYOR=BELT-01\n"
+        f"SRC_SILO={src}\nDST_SILO={dst}\nGRAIN_TYPE=\"优质白小麦🌾\"\n"
+        f"TONNAGE=12.50\nPOLICY_VER=1\n"
+        f'PAYLOAD{{seq={idx}, gate=["V-1","V-2"], ok=true}}\n'
+        f"END_TRANSFER\n"
+    ).encode("utf-8")
+
+
+def run_bench_concurrent(
+    workers: int,
+    per_worker: int,
+    chunk_mode: str,
+    data_dir: Path,
+) -> dict[str, Any]:
+    """Multi-shift concurrency benchmark: P95 per-frame latency, aggregate throughput, RSS."""
+    worker_count = max(1, int(workers))
+    frames_per_worker = max(20, int(per_worker))
+    mode = chunk_mode if chunk_mode in ("whole", "split", "byte") else "whole"
+    total_frames = worker_count * frames_per_worker
+
+    with tempfile.TemporaryDirectory(prefix="silo_bench_conc_", dir=str(data_dir)) as tmp:
+        coord = SiloTransferCoordinator(Path(tmp) / "bench_conc.db")
+        try:
+            frames = [_concurrent_frame_bytes(i) for i in range(total_frames)]
+            latencies: list[float] = []
+            lat_lock = threading.Lock()
+            errors: list[str] = []
+            barrier = threading.Barrier(worker_count + 1)
+
+            def worker(w: int) -> None:
+                sid = f"bench-shift-{w:02d}"
+                try:
+                    coord.open_session(sid, shift_name=f"BENCH-SHIFT-{w:02d}")
+                    barrier.wait()
+                    start_idx = w * frames_per_worker
+                    local_lat: list[float] = []
+                    for j in range(frames_per_worker):
+                        idx = start_idx + j
+                        frame = frames[idx]
+                        f_start = time.perf_counter()
+                        if mode == "whole":
+                            coord.feed_bytes(sid, frame)
+                        elif mode == "byte":
+                            for byte in frame:
+                                coord.feed_bytes(sid, bytes([byte]))
+                        else:
+                            split_pt = max(1, (idx % 13) + 1)
+                            for pos in range(0, len(frame), split_pt):
+                                coord.feed_bytes(sid, frame[pos : pos + split_pt])
+                        local_lat.append((time.perf_counter() - f_start) * 1000.0)
+                    with lat_lock:
+                        latencies.extend(local_lat)
+                except BaseException as exc:  # pragma: no cover - reported in benchmark output
+                    errors.append(f"worker-{w}: {type(exc).__name__}: {exc}")
+
+            threads = [threading.Thread(target=worker, args=(w,), daemon=True) for w in range(worker_count)]
+            for thread in threads:
+                thread.start()
+            barrier.wait()
+            t_start = time.perf_counter()
+            for thread in threads:
+                thread.join()
+            elapsed_s = max(1e-6, time.perf_counter() - t_start)
+
+            latencies.sort()
+            n = len(latencies)
+
+            def percentile(p: float) -> float:
+                return round(latencies[min(n - 1, int(n * p))], 4) if n else 0.0
+
+            rss_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            dispatch_count = len(coord.list_dispatches(limit=100000))
             return {
-                "ok": True,
-                "mode": "bench",
-                "items": count,
-                "total_bytes": total_bytes,
-                "early_queries": early_total,
-                "committed_dispatches": commit_total,
+                "ok": not errors,
+                "mode": "bench-concurrent",
+                "workers": worker_count,
+                "per_worker": frames_per_worker,
+                "chunk_mode": mode,
+                "total_frames": total_frames,
                 "elapsed_seconds": round(elapsed_s, 4),
-                "throughput_frames_per_sec": round(count / elapsed_s, 2),
-                "p95_frame_latency_ms": round(latencies_ms[p95_idx], 4),
-                "peak_memory_kb": round(peak_bytes / 1024.0, 2),
+                "throughput_frames_per_sec": round(total_frames / elapsed_s, 2),
+                "p50_frame_latency_ms": percentile(0.50),
+                "p95_frame_latency_ms": percentile(0.95),
+                "p99_frame_latency_ms": percentile(0.99),
+                "max_frame_latency_ms": round(latencies[-1], 4) if latencies else 0.0,
+                "mean_frame_latency_ms": round(sum(latencies) / n, 4) if n else 0.0,
+                "peak_rss_kb": int(rss_kb),
+                "committed_dispatches": dispatch_count,
+                "errors": errors,
             }
         finally:
             coord.close()
@@ -355,14 +537,27 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_demo = sub.add_parser("demo", help="Run end-to-end streaming transfer demo")
+    p_demo = sub.add_parser("demo", aliases=["run"], help="Run end-to-end streaming transfer demo")
     p_demo.add_argument("--data-dir", type=Path, default=default_data_dir())
 
     p_bench = sub.add_parser("bench", help="Benchmark throughput, P95 latency, and peak memory")
     p_bench.add_argument("--items", type=int, default=600)
     p_bench.add_argument("--data-dir", type=Path, default=default_data_dir())
 
-    p_fuzz = sub.add_parser("fuzz", help="Run arbitrary-split invariance and fault fuzzing")
+    p_bench_conc = sub.add_parser(
+        "bench-concurrent",
+        help="Multi-shift concurrent throughput/P95/RSS benchmark",
+    )
+    p_bench_conc.add_argument("--workers", type=int, default=8)
+    p_bench_conc.add_argument("--per-worker", type=int, default=200)
+    p_bench_conc.add_argument("--chunk", choices=["whole", "split", "byte"], default="whole")
+    p_bench_conc.add_argument("--data-dir", type=Path, default=default_data_dir())
+
+    p_fuzz = sub.add_parser(
+        "fuzz",
+        aliases=["fault-replay"],
+        help="Run arbitrary-split invariance and fault fuzzing",
+    )
     p_fuzz.add_argument("--seed", type=int, default=42)
     p_fuzz.add_argument("--iterations", type=int, default=40)
     p_fuzz.add_argument("--data-dir", type=Path, default=default_data_dir())
@@ -377,6 +572,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+    # Compatibility aliases referenced by RUNNING.md probing guidance.
+    if args.command == "run":
+        args.command = "demo"
+    elif args.command == "fault-replay":
+        args.command = "fuzz"
     data_dir: Path = args.data_dir
     data_dir.mkdir(parents=True, exist_ok=True)
 
@@ -386,6 +586,15 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "bench":
         result = run_bench(args.items, data_dir)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    if args.command == "bench-concurrent":
+        result = run_bench_concurrent(
+            args.workers,
+            args.per_worker,
+            args.chunk,
+            data_dir,
+        )
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
     if args.command == "fuzz":

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -153,11 +154,24 @@ class DispatchLedgerEntry:
     payload: dict[str, Any] = field(default_factory=dict)
     status: DispatchStatus = DispatchStatus.COMMITTED
     created_at: str = ""
+    shift_name: str = ""
+
+    def payload_fingerprint(self) -> str:
+        """Canonical, order-independent hashable rendering of the gate PAYLOAD block."""
+        return json.dumps(
+            self.payload or {},
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
 
     def fingerprint(self) -> str:
+        # The gate payload is part of the order identity: a same ORDER_ID (or idempotency
+        # key) replayed with a changed PAYLOAD block is an IDEMPOTENCY_CONFLICT, not a
+        # retry of the original receipt.
         return (
             f"{self.cmd}|{self.order_id}|{self.src_silo}|{self.dst_silo}|"
-            f"{self.grain_type}|{self.tonnage:.4f}|{self.conveyor}"
+            f"{self.grain_type}|{self.tonnage:.4f}|{self.conveyor}|P={self.payload_fingerprint()}"
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -166,6 +180,7 @@ class DispatchLedgerEntry:
             "idempotency_key": self.idempotency_key,
             "order_id": self.order_id,
             "session_id": self.session_id,
+            "shift_name": self.shift_name,
             "cmd": self.cmd,
             "src_silo": self.src_silo,
             "dst_silo": self.dst_silo,

@@ -24,7 +24,10 @@ API_ROUTES: tuple[dict[str, str], ...] = (
     {"method": "POST", "path": "/api/v1/sessions", "summary": "Open or rebind a shift feed session"},
     {"method": "POST", "path": "/api/v1/sessions/{session_id}/feed", "summary": "Feed raw UTF-8/base64 stream bytes"},
     {"method": "POST", "path": "/api/v1/sessions/{session_id}/flush", "summary": "Flush EOF and isolate truncated frames"},
-    {"method": "GET", "path": "/api/v1/dispatches", "summary": "List committed conveyor dispatch orders"},
+    {"method": "GET", "path": "/api/v1/sessions/{session_id}/receipts", "summary": "Adjudicated receipts claimable by this session only"},
+    {"method": "POST", "path": "/api/v1/sessions/{session_id}/receipts/claim", "summary": "System adjudicates receipt claims for a reconnecting shift"},
+    {"method": "GET", "path": "/api/v1/shifts/{shift_name}/receipts", "summary": "Immutable shift-scoped reconciliation receipts"},
+    {"method": "GET", "path": "/api/v1/dispatches", "summary": "List committed conveyor dispatch orders (filter by session_id/shift_name)"},
     {"method": "GET", "path": "/api/v1/quarantine", "summary": "List quarantined overload/mix/syntax tickets"},
 )
 
@@ -84,12 +87,44 @@ class SiloTransferRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, {"ok": True, "sessions": sessions})
             return
         if path == "/api/v1/dispatches":
-            items = self.server.coordinator.list_dispatches(limit=limit)
-            self._send_json(HTTPStatus.OK, {"ok": True, "count": len(items), "dispatches": items})
+            session_filter = qs.get("session_id", [""])[0].strip() or None
+            shift_filter = qs.get("shift_name", [""])[0].strip() or None
+            items = self.server.coordinator.list_dispatches(
+                limit=limit,
+                session_id=session_filter,
+                shift_name=shift_filter,
+            )
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "count": len(items),
+                    "dispatches": items,
+                    "filters": {"session_id": session_filter, "shift_name": shift_filter},
+                },
+            )
             return
         if path == "/api/v1/quarantine":
-            items = self.server.coordinator.list_quarantine(limit=limit)
+            session_filter = qs.get("session_id", [""])[0].strip() or None
+            items = self.server.coordinator.list_quarantine(limit=limit, session_id=session_filter)
             self._send_json(HTTPStatus.OK, {"ok": True, "count": len(items), "quarantine": items})
+            return
+
+        parts = [seg for seg in path.split("/") if seg]
+        # /api/v1/sessions/{session_id}/receipts
+        if len(parts) == 5 and parts[:3] == ["api", "v1", "sessions"] and parts[4] == "receipts":
+            payload = self.server.coordinator.list_session_receipts(parts[3], limit=limit)
+            self._send_json(HTTPStatus.OK, {"ok": True, **payload})
+            return
+        # /api/v1/shifts/{shift_name}/receipts
+        if (
+            len(parts) == 5
+            and parts[:2] == ["api", "v1"]
+            and parts[2] == "shifts"
+            and parts[4] == "receipts"
+        ):
+            payload = self.server.coordinator.list_shift_receipts(parts[3], limit=limit)
+            self._send_json(HTTPStatus.OK, {"ok": True, **payload})
             return
 
         self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown route: {path}"})
@@ -114,6 +149,16 @@ class SiloTransferRequestHandler(BaseHTTPRequestHandler):
             return
 
         parts = [seg for seg in path.split("/") if seg]
+        # /api/v1/sessions/{session_id}/receipts/claim
+        if (
+            len(parts) == 6
+            and parts[:3] == ["api", "v1", "sessions"]
+            and parts[4] == "receipts"
+            and parts[5] == "claim"
+        ):
+            self._handle_claim_receipts(parts[3], body)
+            return
+
         if len(parts) == 5 and parts[:3] == ["api", "v1", "sessions"]:
             session_id = parts[3]
             action = parts[4]
@@ -128,6 +173,20 @@ class SiloTransferRequestHandler(BaseHTTPRequestHandler):
                 return
 
         self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown route: {path}"})
+
+    def _handle_claim_receipts(self, session_id: str, body: dict[str, Any]) -> None:
+        raw_ids = body.get("dispatch_ids")
+        dispatch_ids = None
+        if raw_ids is not None:
+            if not isinstance(raw_ids, list) or not all(isinstance(item, str) for item in raw_ids):
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "error": "dispatch_ids must be a list of strings"},
+                )
+                return
+            dispatch_ids = raw_ids
+        result = self.server.coordinator.claim_receipts(session_id, dispatch_ids)
+        self._send_json(HTTPStatus.OK, result)
 
     def _handle_open_session(self, body: dict[str, Any]) -> None:
         session_id = str(body.get("session_id", "")).strip()

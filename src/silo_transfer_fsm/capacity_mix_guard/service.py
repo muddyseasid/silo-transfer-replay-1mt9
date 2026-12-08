@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import unicodedata
 
 from silo_transfer_fsm.capacity_mix_guard.contracts import (
@@ -16,6 +17,7 @@ from silo_transfer_fsm.transfer_route_fsm.contracts import TransferCommand, Tran
 from silo_transfer_fsm.utf8_grain_decoder.service import normalize_grain_label
 
 
+@functools.lru_cache(maxsize=8192)
 def canonical_grain_name(raw_name: str) -> str:
     """Normalize grain variety label by stripping decorative emoji/symbols while preserving CJK."""
     normalized = normalize_grain_label(raw_name)
@@ -62,6 +64,16 @@ class CapacityMixGuardService:
 
     def __init__(self, wal: SiloScheduleWalService) -> None:
         self._wal = wal
+        # Policy versions are immutable once published; the anti-mix matrix only depends
+        # on the version's forbidden pair tuple, so building it per frame is pure waste.
+        self._matrix_cache: dict[int, GrainMixMatrix] = {}
+
+    def _matrix_for(self, policy: PolicyVersionSpec) -> GrainMixMatrix:
+        matrix = self._matrix_cache.get(policy.version)
+        if matrix is None:
+            matrix = GrainMixMatrix(policy.forbidden_mix_pairs)
+            self._matrix_cache[policy.version] = matrix
+        return matrix
 
     def evaluate(
         self,
@@ -70,7 +82,7 @@ class CapacityMixGuardService:
         session_policy_version: int,
     ) -> GuardVerdict:
         """Run all safety rules against live WAL state and return a priority-ranked verdict."""
-        policy = self._wal.get_active_policy()
+        policy = self._wal.get_active_policy_cached()
         violations: list[RuleViolation] = []
         canon_grain = canonical_grain_name(frame.grain_type) if frame.grain_type else ""
 
@@ -91,7 +103,7 @@ class CapacityMixGuardService:
             self._check_conveyor(frame.conveyor, policy, violations)
 
         if frame.cmd == TransferCommand.SELECT_SILO:
-            target = self._wal.get_silo(frame.silo_id)
+            target = self._wal.get_silo_cached(frame.silo_id)
             if target is None:
                 self._add_violation(
                     violations,
@@ -104,7 +116,7 @@ class CapacityMixGuardService:
                 self._check_silo_operable(target, "selected", violations)
 
         elif frame.cmd == TransferCommand.PURGE_SILO:
-            target = self._wal.get_silo(frame.silo_id)
+            target = self._wal.get_silo_cached(frame.silo_id)
             if target is None:
                 self._add_violation(
                     violations,
@@ -149,8 +161,8 @@ class CapacityMixGuardService:
         canon_grain: str,
         violations: list[RuleViolation],
     ) -> tuple[int | None, int | None, float, float]:
-        src = self._wal.get_silo(frame.src_silo)
-        dst = self._wal.get_silo(frame.dst_silo)
+        src = self._wal.get_silo_cached(frame.src_silo)
+        dst = self._wal.get_silo_cached(frame.dst_silo)
         src_ver = src.row_version if src is not None else None
         dst_ver = dst.row_version if dst is not None else None
         projected_dst = 0.0
@@ -184,7 +196,7 @@ class CapacityMixGuardService:
         else:
             self._check_silo_operable(dst, "destination", violations)
 
-        matrix = GrainMixMatrix(policy.forbidden_mix_pairs)
+        matrix = self._matrix_for(policy)
         if dst is not None and dst.current_tons > 1e-6:
             compatible, detail = matrix.is_mix_compatible(dst.grain_type, canon_grain)
             if not compatible:

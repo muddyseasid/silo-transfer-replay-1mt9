@@ -64,9 +64,12 @@
    - 对当前持有未闭合动作半帧的会话，立即撤销该半帧并通过 `overload_quarantine` 记录版本撤销隔离票据；
    - 后续帧在 `transfer_route_fsm` 与 `capacity_mix_guard` 校验时必须匹配最新激活策略版本，否则拒绝落盘，防止旧规则半帧在新策略下发生脏提交。
 4. `conveyor_emit_gate` 在提交倒仓指令时，携带源仓与目标仓的 `row_version` 及 `idempotency_key` 调用 `silo_schedule_wal` 原子事务，确保并发写入或重试投递不会重复扣减或超载写入。
+5. 动作帧在安全裁决**之前**先做台账身份裁决：`DispatchLedgerEntry.fingerprint()` 覆盖 CMD/订单/仓号/粮种/吨数/输送链与规范化 `PAYLOAD` JSON；键或 `ORDER_ID` 命中且指纹一致即返回原回执（`IDEMPOTENT_REPLAY`，同一 `dispatch_id`，零仓容变更），指纹不一致即抛 `IdempotencyConflictError` 并转隔离台账。派单表对 `order_id` 建唯一索引（旧库存在重复时降级为普通索引），并冗余不可变 `shift_name` 快照与 `session_id` 归属索引，支撑 `/sessions/{id}/receipts`、`/shifts/{name}/receipts` 与 claim 裁决。
+6. 并发模型为“会话级锁 + 门控提交锁 + WAL 锁”三层：每个班次会话的解码/词法/FSM 流水线由独立 `RLock` 保护，不同班次的切块解析可并行推进；`ConveyorEmitGateService._commit_lock` 将“安全裁决 + 原子提交”临界区串行化，保证裁决读取的 `row_version` 与提交一致，避免共享筒仓上的伪乐观锁冲突；策略切换经独立策略锁遍历会话并在会话锁内撤销半帧，锁序固定为 会话锁 → 门控锁 → WAL 锁，无环。WAL 层维护仓容与激活策略的内存投影缓存，热路径读取免 SQL/免 JSON 重复解析，会话提交/隔离计数并入同一写事务。
 
 ## 4. 内存界限与性能考量
 
 - 单会话缓冲采用 `bytearray` + `head` 偏移指针设计，只有已消费字节超过压缩阈值且占缓冲区一半以上时才执行一次前移压缩，确保单字节喂入大流时整体复杂度为线性 $O(N)$。
 - 词法器与状态机均不保留已完成帧的历史全文；隔离票据仅截取配置长度内的原始片段摘要，避免畸形长报文导致内存泄漏。
-- CLI `bench` 子命令基于 `time.perf_counter` 与 `tracemalloc` 实测端到端吞吐、P95 单帧时延与峰值堆内存。
+- CLI `bench` 子命令基于 `time.perf_counter` 与 `tracemalloc` 实测端到端吞吐、P95 单帧时延与峰值堆内存；吞吐/P95 在无 profiler 扰动的计时趟次采集，峰值内存在独立插桩趟次采集，避免 tracemalloc 分配钩子把时延放大数倍。
+- `bench-concurrent` 子命令以多线程多班次会话实测并发 P95/P99、聚合吞吐与 `ru_maxrss` 峰值 RSS；热路径通过仓容/策略投影缓存、粮种规范化与防混矩阵 memoization、合并写事务、per-channel 缓冲锁与 PAYLOAD 状态快分发降低单帧常数，内存中不保留随单量增长的回执索引（身份查询走 SQLite 索引），峰值内存与原版同量级。

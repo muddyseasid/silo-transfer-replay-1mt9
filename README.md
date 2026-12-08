@@ -11,6 +11,9 @@
 - **早吐与整令缓冲双轨裁决**：`QUERY_LEVEL` 等只读料位查询在必需字段齐备后即时增量输出；`TRANSFER_GRAIN`、`PURGE_SILO`、`START_CONVEYOR` 等高风险操作整令缓冲至 `END_TRANSFER`，通过仓容料位超载闸控与粮种禁混矩阵校验后原子落盘。
 - **故障隔离与帧重同步**：超载指令、粮种混仓、非法状态跳转、嵌套超深与截断尾块统一转入隔离台账并重同步至下一有效 `BEGIN_TRANSFER` 标记，不影响同流后续合法指令。
 - **多班次会话与策略版本传播**：基于 SQLite WAL 维护筒仓实时料位、规则版本与幂等提交账本；策略升级或回退时撤销旧版本未闭合半帧，乐观锁防止并发超载双扣。
+- **原单重试与同号改载荷隔离**：订单身份指纹覆盖 `PAYLOAD` 闸门载荷；目标仓到达安全线后，原单重试仍返回同一 `dispatch_id` 原回执且绝不重复扣料；同号单改写载荷一律 `IDEMPOTENCY_CONFLICT` 隔离。
+- **回执归属裁决与换班对账**：每张派单记录归属会话与提交时班次快照；重连/换班后仅本会话可领取自身回执，异班次索取由系统拒绝，旧策略会话未重绑不得生效新单，但历史台账与班次回执随时可对账。
+- **并发性能**：会话级锁替代全局串行、策略/粮种矩阵/仓容投影内存缓存、提交与计数合并事务、台账优先幂等裁决；`bench-concurrent` 可实测多班次并发 P95/吞吐/RSS。
 
 ## 目录结构
 
@@ -34,8 +37,11 @@ PYTHONPATH=src python3 -m unittest discover -s tests -p "test_*.py" -v
 # 演示端到端倒仓流式解析、防混与超载闸控
 PYTHONPATH=src python3 -m silo_transfer_fsm.cli demo
 
-# 吞吐、P95 时延与峰值内存基准测试
+# 吞吐、P95 时延与峰值内存基准测试（计时趟次不含 tracemalloc 扰动，内存单独插桩）
 PYTHONPATH=src python3 -m silo_transfer_fsm.cli bench --items 600
+
+# 多班次并发压测（8 班次 x 200 帧，整包/随机切分/单字节可选）
+PYTHONPATH=src python3 -m silo_transfer_fsm.cli bench-concurrent --workers 8 --per-worker 200 --chunk whole
 
 # 随机切分等价性与畸形字节流对抗测试
 PYTHONPATH=src python3 -m silo_transfer_fsm.cli fuzz --seed 42 --iterations 40

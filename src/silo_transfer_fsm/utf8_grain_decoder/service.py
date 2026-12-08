@@ -59,8 +59,9 @@ class IncrementalUtf8GrainDecoder:
         spans: list[DecodedCharSpan] = []
         anomalies: list[Utf8DecodeAnomaly] = []
         bom_here = 0
-        raw_bytes = bytes(chunk)
-        for byte in raw_bytes:
+        # Iterate the input directly: bytes/bytearray/memoryview all yield ints and the
+        # state machine never retains the chunk, so a defensive copy is pure hot-path cost.
+        for byte in chunk:
             bom_delta = self._step_byte(byte, spans, anomalies)
             bom_here += bom_delta
         text = "".join(span.char for span in spans)
@@ -69,7 +70,7 @@ class IncrementalUtf8GrainDecoder:
             spans=tuple(spans),
             anomalies=tuple(anomalies),
             bom_stripped=bom_here,
-            bytes_consumed=len(raw_bytes),
+            bytes_consumed=len(chunk),
         )
 
     def finish(self) -> DecodedSegment:
@@ -108,6 +109,25 @@ class IncrementalUtf8GrainDecoder:
         pos = self._byte_cursor
         self._byte_cursor += 1
         if self._expected_len == 0:
+            if byte <= 0x7F:
+                # Fast path for ASCII (the vast majority of directive bytes): no pending
+                # sequence state and no Unicode combining lookup. Mirrors the generic
+                # _start_sequence -> _emit_valid_char transition exactly.
+                self._at_stream_start = False
+                ch = chr(byte)
+                spans.append(
+                    DecodedCharSpan(
+                        char=ch,
+                        byte_start=pos,
+                        byte_end=pos + 1,
+                        char_offset=self._char_cursor,
+                        is_combining=False,
+                        is_replacement=False,
+                    )
+                )
+                self._char_cursor += 1
+                self._at_line_start = byte == 0x0A or byte == 0x0D
+                return 0
             return self._start_sequence(byte, pos, spans, anomalies)
 
         if not self._is_valid_continuation(byte):
@@ -236,9 +256,13 @@ class IncrementalUtf8GrainDecoder:
         byte_end: int,
         spans: list[DecodedCharSpan],
     ) -> None:
-        is_comb = unicodedata.combining(ch) != 0 or ch == "\u200d"
-        if is_comb:
+        # Combining marks and ZWJ (U+200D) are non-ASCII; skip the unicodedata lookup
+        # for the overwhelmingly common ASCII characters.
+        if ord(ch) > 0x7F and (unicodedata.combining(ch) != 0 or ch == chr(0x200D)):
+            is_comb = True
             self._combining_marks_seen += 1
+        else:
+            is_comb = False
         spans.append(
             DecodedCharSpan(
                 char=ch,

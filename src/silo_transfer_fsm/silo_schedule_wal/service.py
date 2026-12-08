@@ -6,6 +6,7 @@ import hashlib
 import json
 import sqlite3
 import threading
+from dataclasses import replace as replace_dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -38,6 +39,7 @@ class SiloScheduleWalService:
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._active_policy_cache: PolicyVersionSpec | None = None
+        self._silo_cache: dict[str, SiloBinState] | None = None
         self._conn = sqlite3.connect(
             str(self._db_path),
             timeout=10.0,
@@ -98,6 +100,7 @@ class SiloScheduleWalService:
                     idempotency_key TEXT UNIQUE NOT NULL,
                     order_id TEXT NOT NULL,
                     session_id TEXT NOT NULL,
+                    shift_name TEXT NOT NULL DEFAULT '',
                     cmd TEXT NOT NULL,
                     src_silo TEXT NOT NULL,
                     dst_silo TEXT NOT NULL,
@@ -124,6 +127,61 @@ class SiloScheduleWalService:
                 );
                 """
             )
+            self._migrate_ledger_indexes()
+
+    def _migrate_ledger_indexes(self) -> None:
+        """Add the shift ownership column (older snapshots) and adjudication indexes."""
+        columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(dispatch_ledger);").fetchall()}
+        if "shift_name" not in columns:
+            self._conn.execute(
+                "ALTER TABLE dispatch_ledger ADD COLUMN shift_name TEXT NOT NULL DEFAULT '';"
+            )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_dispatch_session ON dispatch_ledger(session_id);"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_dispatch_order ON dispatch_ledger(order_id);"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_dispatch_shift ON dispatch_ledger(shift_name);"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_quarantine_session ON quarantine_log(session_id);"
+        )
+        # One committed receipt per business order number. Older databases that already
+        # contain duplicate order ids keep the non-unique index instead of failing startup.
+        duplicate = self._conn.execute(
+            "SELECT order_id FROM dispatch_ledger GROUP BY order_id HAVING COUNT(*) > 1 LIMIT 1;"
+        ).fetchone()
+        if duplicate is None:
+            self._conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_dispatch_order_unique "
+                "ON dispatch_ledger(order_id);"
+            )
+
+    def _load_silo_cache(self) -> dict[str, SiloBinState]:
+        rows = self._conn.execute("SELECT * FROM silo_bins ORDER BY silo_id ASC;").fetchall()
+        return {row["silo_id"]: self._row_to_silo(row) for row in rows}
+
+    def _row_to_dispatch(self, row: sqlite3.Row, *, replay: bool = False) -> DispatchLedgerEntry:
+        keys = row.keys()
+        return DispatchLedgerEntry(
+            dispatch_id=row["dispatch_id"],
+            idempotency_key=row["idempotency_key"],
+            order_id=row["order_id"],
+            session_id=row["session_id"],
+            shift_name=row["shift_name"] if "shift_name" in keys else "",
+            cmd=row["cmd"],
+            src_silo=row["src_silo"],
+            dst_silo=row["dst_silo"],
+            grain_type=row["grain_type"],
+            tonnage=float(row["tonnage"]),
+            policy_version=int(row["policy_version"]),
+            conveyor=row["conveyor"],
+            payload=json.loads(row["payload_json"]),
+            status=DispatchStatus.IDEMPOTENT_REPLAY if replay else DispatchStatus(row["status"]),
+            created_at=row["created_at"],
+        )
 
     def seed_defaults(self, config: dict[str, Any]) -> None:
         """Idempotently populate initial policy version and silo bin baselines."""
@@ -172,6 +230,7 @@ class SiloScheduleWalService:
                         )
                 self._conn.execute("COMMIT;")
                 self._active_policy_cache = None
+                self._silo_cache = self._load_silo_cache()
             except Exception:
                 self._conn.execute("ROLLBACK;")
                 raise
@@ -204,13 +263,22 @@ class SiloScheduleWalService:
 
     def get_silo(self, silo_id: str) -> SiloBinState | None:
         with self._lock:
-            row = self._conn.execute("SELECT * FROM silo_bins WHERE silo_id = ?;", (silo_id,)).fetchone()
-            return self._row_to_silo(row) if row is not None else None
+            if self._silo_cache is None:
+                self._silo_cache = self._load_silo_cache()
+            return self._silo_cache.get(silo_id)
+
+    def get_silo_cached(self, silo_id: str) -> SiloBinState | None:
+        """Lock-free projection read for the serialized arbitration hot path."""
+        cache = self._silo_cache
+        if cache is None:
+            return self.get_silo(silo_id)
+        return cache.get(silo_id)
 
     def list_silos(self) -> list[SiloBinState]:
         with self._lock:
-            rows = self._conn.execute("SELECT * FROM silo_bins ORDER BY silo_id ASC;").fetchall()
-            return [self._row_to_silo(row) for row in rows]
+            if self._silo_cache is None:
+                self._silo_cache = self._load_silo_cache()
+            return list(self._silo_cache.values())
 
     def get_active_policy(self) -> PolicyVersionSpec:
         with self._lock:
@@ -228,6 +296,21 @@ class SiloScheduleWalService:
         with self._lock:
             rows = self._conn.execute("SELECT * FROM policy_versions ORDER BY version ASC;").fetchall()
             return [self._row_to_policy(row) for row in rows]
+
+    def cached_active_policy_version(self) -> int:
+        """Hot-path policy version read without taking the WAL lock (cache reference is
+        atomically replaced on publish/rollback; a miss falls back to the locked load)."""
+        cache = self._active_policy_cache
+        if cache is not None:
+            return cache.version
+        return self.get_active_policy().version
+
+    def get_active_policy_cached(self) -> PolicyVersionSpec:
+        """Hot-path full policy spec read from the immutable-by-version cache."""
+        cache = self._active_policy_cache
+        if cache is not None:
+            return cache
+        return self.get_active_policy()
 
     def publish_policy_version(
         self,
@@ -311,7 +394,6 @@ class SiloScheduleWalService:
                     (session_id, shift_name, int(policy_version), SessionLifecycle.OPEN.value, now),
                 )
                 self._conn.execute("COMMIT;")
-                self._active_policy_cache = None
             except Exception:
                 self._conn.execute("ROLLBACK;")
                 raise
@@ -376,10 +458,63 @@ class SiloScheduleWalService:
                         (delta_bytes, delta_committed, delta_quarantined, now, session_id),
                     )
                 self._conn.execute("COMMIT;")
-                self._active_policy_cache = None
             except Exception:
                 self._conn.execute("ROLLBACK;")
                 raise
+
+    def find_committed_request(
+        self, entry: DispatchLedgerEntry
+    ) -> DispatchLedgerEntry | None:
+        """Adjudicate a retried order against the ledger before safety re-validation.
+
+        Matches by idempotency key first (client retry token) and then by business
+        ORDER_ID. An identical fingerprint returns the ORIGINAL receipt as a replay;
+        a changed fingerprint (e.g. altered gate PAYLOAD) raises IdempotencyConflictError.
+        """
+        with self._lock:
+            req_fp = entry.fingerprint()
+            row = self._conn.execute(
+                "SELECT * FROM dispatch_ledger WHERE idempotency_key = ? LIMIT 1;",
+                (entry.idempotency_key,),
+            ).fetchone()
+            if row is None and entry.order_id:
+                row = self._conn.execute(
+                    "SELECT * FROM dispatch_ledger WHERE order_id = ? ORDER BY rowid ASC LIMIT 1;",
+                    (entry.order_id,),
+                ).fetchone()
+            if row is None:
+                return None
+            if row["request_fingerprint"] != req_fp:
+                raise IdempotencyConflictError(
+                    f"Order '{entry.order_id}' (idempotency key '{entry.idempotency_key}') "
+                    "was replayed with a changed gate payload fingerprint; isolating"
+                )
+            return self._row_to_dispatch(row, replay=True)
+
+    def get_dispatch(self, dispatch_id: str) -> DispatchLedgerEntry | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM dispatch_ledger WHERE dispatch_id = ?;",
+                (dispatch_id,),
+            ).fetchone()
+            return self._row_to_dispatch(row) if row is not None else None
+
+    def list_shift_sessions(self) -> list[ShiftSessionRecord]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM shift_sessions ORDER BY session_id ASC;").fetchall()
+            return [
+                ShiftSessionRecord(
+                    session_id=row["session_id"],
+                    shift_name=row["shift_name"],
+                    bound_policy_version=int(row["bound_policy_version"]),
+                    status=SessionLifecycle(row["status"]),
+                    bytes_processed=int(row["bytes_processed"]),
+                    frames_committed=int(row["frames_committed"]),
+                    frames_quarantined=int(row["frames_quarantined"]),
+                    updated_at=row["updated_at"],
+                )
+                for row in rows
+            ]
 
     def commit_transfer_atomic(
         self,
@@ -403,25 +538,27 @@ class SiloScheduleWalService:
                 if existing is not None:
                     if existing["request_fingerprint"] != req_fp:
                         raise IdempotencyConflictError(
-                            f"Idempotency key '{entry.idempotency_key}' reused with conflicting payload"
+                            f"Idempotency key '{entry.idempotency_key}' reused with a "
+                            "changed gate payload fingerprint"
                         )
                     self._conn.execute("COMMIT;")
-                    return DispatchLedgerEntry(
-                        dispatch_id=existing["dispatch_id"],
-                        idempotency_key=existing["idempotency_key"],
-                        order_id=existing["order_id"],
-                        session_id=existing["session_id"],
-                        cmd=existing["cmd"],
-                        src_silo=existing["src_silo"],
-                        dst_silo=existing["dst_silo"],
-                        grain_type=existing["grain_type"],
-                        tonnage=float(existing["tonnage"]),
-                        policy_version=int(existing["policy_version"]),
-                        conveyor=existing["conveyor"],
-                        payload=json.loads(existing["payload_json"]),
-                        status=DispatchStatus.IDEMPOTENT_REPLAY,
-                        created_at=existing["created_at"],
-                    )
+                    return self._row_to_dispatch(existing, replay=True)
+
+                # Business ORDER_ID identity: one committed receipt per order number.
+                # Same order + same gate request is the original-order retry; a changed
+                # PAYLOAD (or any gate field) is an isolation-grade conflict.
+                order_row = self._conn.execute(
+                    "SELECT * FROM dispatch_ledger WHERE order_id = ? ORDER BY rowid ASC LIMIT 1;",
+                    (entry.order_id,),
+                ).fetchone()
+                if order_row is not None:
+                    if order_row["request_fingerprint"] != req_fp:
+                        raise IdempotencyConflictError(
+                            f"Order '{entry.order_id}' reused with changed gate payload; "
+                            "same-number order with a different gate load must be quarantined"
+                        )
+                    self._conn.execute("COMMIT;")
+                    return self._row_to_dispatch(order_row, replay=True)
 
                 active_row = self._conn.execute(
                     "SELECT version, overload_margin_pct FROM policy_versions WHERE active = 1 LIMIT 1;"
@@ -433,6 +570,7 @@ class SiloScheduleWalService:
                     )
                 margin_pct = float(active_row["overload_margin_pct"])
 
+                cache_updates: dict[str, SiloBinState] = {}
                 if mutate_mode == "TRANSFER":
                     src = self._conn.execute(
                         "SELECT * FROM silo_bins WHERE silo_id = ?;", (entry.src_silo,)
@@ -444,6 +582,8 @@ class SiloScheduleWalService:
                         raise SiloNotFoundError(f"Source silo '{entry.src_silo}' not found")
                     if dst is None:
                         raise SiloNotFoundError(f"Destination silo '{entry.dst_silo}' not found")
+                    src_state = self._row_to_silo(src)
+                    dst_state = self._row_to_silo(dst)
                     src_ver = int(src["row_version"]) if expected_src_version is None else int(expected_src_version)
                     dst_ver = int(dst["row_version"]) if expected_dst_version is None else int(expected_dst_version)
                     new_src_tons = round(float(src["current_tons"]) - entry.tonnage, 4)
@@ -482,11 +622,28 @@ class SiloScheduleWalService:
                         raise OptimisticLockConflictError(
                             f"Optimistic version mismatch on target silo '{entry.dst_silo}' (expected v{dst_ver})"
                         )
+                    cache_updates[entry.src_silo] = replace_dataclass(
+                        src_state,
+                        current_tons=max(0.0, new_src_tons),
+                        grain_type=src_grain,
+                        status=SiloStatus(src_status),
+                        row_version=src_ver + 1,
+                        updated_at=now,
+                    )
+                    cache_updates[entry.dst_silo] = replace_dataclass(
+                        dst_state,
+                        current_tons=new_dst_tons,
+                        grain_type=dst_grain,
+                        status=SiloStatus.ACTIVE,
+                        row_version=dst_ver + 1,
+                        updated_at=now,
+                    )
                 elif mutate_mode == "PURGE":
                     target_id = entry.src_silo or entry.dst_silo
                     row = self._conn.execute("SELECT * FROM silo_bins WHERE silo_id = ?;", (target_id,)).fetchone()
                     if row is None:
                         raise SiloNotFoundError(f"Silo '{target_id}' not found for purge")
+                    target_state = self._row_to_silo(row)
                     ver = int(row["row_version"]) if expected_src_version is None else int(expected_src_version)
                     cur = self._conn.execute(
                         """
@@ -501,6 +658,14 @@ class SiloScheduleWalService:
                         raise OptimisticLockConflictError(
                             f"Optimistic version mismatch purging silo '{target_id}' (expected v{ver})"
                         )
+                    cache_updates[target_id] = replace_dataclass(
+                        target_state,
+                        current_tons=0.0,
+                        grain_type="",
+                        status=SiloStatus.EMPTY,
+                        row_version=ver + 1,
+                        updated_at=now,
+                    )
 
                 dispatch_id = entry.dispatch_id or (
                     "DSP-" + hashlib.sha256(f"{entry.idempotency_key}:{now}".encode("utf-8")).hexdigest()[:12].upper()
@@ -508,16 +673,17 @@ class SiloScheduleWalService:
                 self._conn.execute(
                     """
                     INSERT INTO dispatch_ledger (
-                        dispatch_id, idempotency_key, order_id, session_id, cmd,
+                        dispatch_id, idempotency_key, order_id, session_id, shift_name, cmd,
                         src_silo, dst_silo, grain_type, tonnage, policy_version,
                         conveyor, payload_json, request_fingerprint, status, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                     """,
                     (
                         dispatch_id,
                         entry.idempotency_key,
                         entry.order_id,
                         entry.session_id,
+                        entry.shift_name or "",
                         entry.cmd,
                         entry.src_silo,
                         entry.dst_silo,
@@ -531,12 +697,25 @@ class SiloScheduleWalService:
                         now,
                     ),
                 )
+                # Fold the per-session committed counter into the same atomic transaction so
+                # the hot commit path needs only one write transaction per dispatch.
+                self._conn.execute(
+                    """
+                    UPDATE shift_sessions
+                    SET frames_committed = frames_committed + 1, updated_at = ?
+                    WHERE session_id = ?;
+                    """,
+                    (now, entry.session_id),
+                )
                 self._conn.execute("COMMIT;")
+                if self._silo_cache is not None:
+                    self._silo_cache.update(cache_updates)
                 return DispatchLedgerEntry(
                     dispatch_id=dispatch_id,
                     idempotency_key=entry.idempotency_key,
                     order_id=entry.order_id,
                     session_id=entry.session_id,
+                    shift_name=entry.shift_name or "",
                     cmd=entry.cmd,
                     src_silo=entry.src_silo,
                     dst_silo=entry.dst_silo,
@@ -548,6 +727,12 @@ class SiloScheduleWalService:
                     status=DispatchStatus.COMMITTED,
                     created_at=now,
                 )
+            except sqlite3.IntegrityError as exc:
+                self._conn.execute("ROLLBACK;")
+                raise IdempotencyConflictError(
+                    f"Concurrent duplicate order/idempotency submission for "
+                    f"'{entry.order_id}'/'{entry.idempotency_key}': {exc}"
+                ) from exc
             except Exception:
                 self._conn.execute("ROLLBACK;")
                 raise
@@ -577,8 +762,15 @@ class SiloScheduleWalService:
                         created,
                     ),
                 )
+                self._conn.execute(
+                    """
+                    UPDATE shift_sessions
+                    SET frames_quarantined = frames_quarantined + 1, updated_at = ?
+                    WHERE session_id = ?;
+                    """,
+                    (created, row.session_id),
+                )
                 self._conn.execute("COMMIT;")
-                self._active_policy_cache = None
             except Exception:
                 self._conn.execute("ROLLBACK;")
                 raise
@@ -595,36 +787,47 @@ class SiloScheduleWalService:
                 created_at=created,
             )
 
-    def list_dispatches(self, limit: int = 100) -> list[DispatchLedgerEntry]:
+    def list_dispatches(
+        self,
+        limit: int = 100,
+        *,
+        session_id: str | None = None,
+        shift_name: str | None = None,
+    ) -> list[DispatchLedgerEntry]:
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM dispatch_ledger ORDER BY rowid DESC LIMIT ?;", (int(limit),)
-            ).fetchall()
-            return [
-                DispatchLedgerEntry(
-                    dispatch_id=r["dispatch_id"],
-                    idempotency_key=r["idempotency_key"],
-                    order_id=r["order_id"],
-                    session_id=r["session_id"],
-                    cmd=r["cmd"],
-                    src_silo=r["src_silo"],
-                    dst_silo=r["dst_silo"],
-                    grain_type=r["grain_type"],
-                    tonnage=float(r["tonnage"]),
-                    policy_version=int(r["policy_version"]),
-                    conveyor=r["conveyor"],
-                    payload=json.loads(r["payload_json"]),
-                    status=DispatchStatus(r["status"]),
-                    created_at=r["created_at"],
-                )
-                for r in rows
-            ]
+            sql = "SELECT * FROM dispatch_ledger WHERE 1 = 1"
+            params: list[Any] = []
+            if session_id:
+                sql += " AND session_id = ?"
+                params.append(session_id)
+            if shift_name:
+                sql += " AND shift_name = ?"
+                params.append(shift_name)
+            sql += " ORDER BY rowid DESC LIMIT ?"
+            params.append(int(limit))
+            rows = self._conn.execute(sql, tuple(params)).fetchall()
+            return [self._row_to_dispatch(r) for r in rows]
 
-    def list_quarantine(self, limit: int = 100) -> list[QuarantineAuditRow]:
+    def list_quarantine(
+        self,
+        limit: int = 100,
+        *,
+        session_id: str | None = None,
+        session_ids: tuple[str, ...] | list[str] | None = None,
+    ) -> list[QuarantineAuditRow]:
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM quarantine_log ORDER BY rowid DESC LIMIT ?;", (int(limit),)
-            ).fetchall()
+            sql = "SELECT * FROM quarantine_log WHERE 1 = 1"
+            params: list[Any] = []
+            if session_id:
+                sql += " AND session_id = ?"
+                params.append(session_id)
+            elif session_ids:
+                ids = [str(sid) for sid in session_ids]
+                sql += f" AND session_id IN ({','.join('?' for _ in ids)})"
+                params.extend(ids)
+            sql += " ORDER BY rowid DESC LIMIT ?"
+            params.append(int(limit))
+            rows = self._conn.execute(sql, tuple(params)).fetchall()
             return [
                 QuarantineAuditRow(
                     ticket_id=r["ticket_id"],

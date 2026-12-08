@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+
 from silo_transfer_fsm.capacity_mix_guard.service import CapacityMixGuardService
 from silo_transfer_fsm.conveyor_emit_gate.contracts import (
     EarlyQueryPayload,
@@ -37,6 +39,10 @@ class ConveyorEmitGateService:
         self._wal = wal
         self._guard = guard
         self._quarantine = quarantine
+        # Serializes the safety-evaluation + atomic-commit critical section across shift
+        # sessions so verdict row versions stay current and concurrent shifts never produce
+        # spurious optimistic-lock quarantines on shared silos. Parsing stays outside it.
+        self._commit_lock = threading.RLock()
 
     def arbitrate(
         self,
@@ -44,6 +50,7 @@ class ConveyorEmitGateService:
         *,
         session_id: str,
         session_policy_version: int,
+        shift_name: str = "",
     ) -> GateOutcome:
         """Process a single FSM event according to early-emit vs buffered-validation policy."""
         if event.kind == FsmEventKind.FRAME_FAULT and event.fault is not None:
@@ -57,7 +64,6 @@ class ConveyorEmitGateService:
                 detail=fault.message,
                 raw_excerpt=fault.raw_excerpt,
             )
-            self._wal.update_session_metrics(session_id, delta_quarantined=1)
             return GateOutcome(
                 decision=GateDecision.QUARANTINED,
                 emit_mode=EmitMode.FAULT_ISOLATED,
@@ -85,6 +91,7 @@ class ConveyorEmitGateService:
             frame,
             session_id=session_id,
             session_policy_version=session_policy_version,
+            shift_name=shift_name,
         )
 
     def _execute_read_query(
@@ -156,33 +163,13 @@ class ConveyorEmitGateService:
         *,
         session_id: str,
         session_policy_version: int,
+        shift_name: str = "",
     ) -> GateOutcome:
-        verdict = self._guard.evaluate(frame, session_policy_version=session_policy_version)
-        if not verdict.allowed:
-            detail_parts = [f"[{v.code.value}] {v.message}" for v in verdict.violations]
-            excerpt = (
-                f"CMD={frame.cmd.value}; SRC={frame.src_silo or frame.silo_id}; "
-                f"DST={frame.dst_silo}; GRAIN={frame.grain_type}; TONS={frame.tonnage}"
-            )
-            ticket = self._quarantine.quarantine(
-                session_id=session_id,
-                order_id=frame.order_id,
-                reason_code=verdict.primary_code,
-                policy_version=session_policy_version,
-                byte_offset=frame.start_byte,
-                detail=" | ".join(detail_parts),
-                raw_excerpt=excerpt,
-            )
-            self._wal.update_session_metrics(session_id, delta_quarantined=1)
-            return GateOutcome(
-                decision=GateDecision.QUARANTINED,
-                emit_mode=EmitMode.BUFFERED_COMMIT,
-                order_id=frame.order_id,
-                cmd=frame.cmd.value,
-                verdict=verdict,
-                quarantine_ticket=ticket,
-            )
-
+        # Resolve the mutation shape and build the ledger request first so that retry
+        # adjudication can happen BEFORE live safety re-evaluation. Once an order has been
+        # committed, its original receipt is authoritative: even if the destination has
+        # since reached the safety line, an identical retry must replay the original receipt
+        # and never deduct material again.
         mutate_mode = "CONTROL"
         src_silo = frame.src_silo or frame.silo_id
         dst_silo = frame.dst_silo
@@ -192,59 +179,133 @@ class ConveyorEmitGateService:
             mutate_mode = "PURGE"
             src_silo = frame.silo_id
 
+        owner_shift = shift_name or self._shift_for_session(session_id)
         entry = DispatchLedgerEntry(
             dispatch_id="",
             idempotency_key=frame.idempotency_key,
             order_id=frame.order_id,
             session_id=session_id,
+            shift_name=owner_shift,
             cmd=frame.cmd.value,
             src_silo=src_silo,
             dst_silo=dst_silo,
             grain_type=frame.grain_type,
             tonnage=frame.tonnage,
-            policy_version=verdict.active_policy_version,
+            policy_version=session_policy_version,
             conveyor=frame.conveyor,
             payload=frame.payload,
         )
-        try:
-            committed = self._wal.commit_transfer_atomic(
-                entry=entry,
-                expected_policy_version=verdict.active_policy_version,
-                expected_src_version=verdict.src_row_version,
-                expected_dst_version=verdict.dst_row_version,
-                mutate_mode=mutate_mode,
-            )
-        except WalLedgerError as exc:
-            ticket = self._quarantine.quarantine(
-                session_id=session_id,
-                order_id=frame.order_id,
-                reason_code=exc.code,
-                policy_version=session_policy_version,
-                byte_offset=frame.start_byte,
-                detail=str(exc),
-                raw_excerpt=f"CMD={frame.cmd.value}; IDEM={frame.idempotency_key}",
-            )
-            self._wal.update_session_metrics(session_id, delta_quarantined=1)
+
+        with self._commit_lock:
+            # 1) Ledger-first idempotency / same-number payload adjudication.
+            try:
+                replayed = self._wal.find_committed_request(entry)
+            except WalLedgerError as exc:
+                return self._quarantine_request(
+                    frame=frame,
+                    session_id=session_id,
+                    session_policy_version=session_policy_version,
+                    reason_code=exc.code,
+                    detail=str(exc),
+                    excerpt=f"CMD={frame.cmd.value}; ORDER={frame.order_id}; IDEM={frame.idempotency_key}",
+                )
+            if replayed is not None:
+                return GateOutcome(
+                    decision=GateDecision.IDEMPOTENT_REPLAY,
+                    emit_mode=EmitMode.BUFFERED_COMMIT,
+                    order_id=frame.order_id,
+                    cmd=frame.cmd.value,
+                    dispatch=replayed,
+                )
+
+            # 2) Fresh safety evaluation against current water levels and active policy.
+            verdict = self._guard.evaluate(frame, session_policy_version=session_policy_version)
+            if not verdict.allowed:
+                detail_parts = [f"[{v.code.value}] {v.message}" for v in verdict.violations]
+                excerpt = (
+                    f"CMD={frame.cmd.value}; SRC={frame.src_silo or frame.silo_id}; "
+                    f"DST={frame.dst_silo}; GRAIN={frame.grain_type}; TONS={frame.tonnage}"
+                )
+                ticket = self._quarantine.quarantine(
+                    session_id=session_id,
+                    order_id=frame.order_id,
+                    reason_code=verdict.primary_code,
+                    policy_version=session_policy_version,
+                    byte_offset=frame.start_byte,
+                    detail=" | ".join(detail_parts),
+                    raw_excerpt=excerpt,
+                )
+                return GateOutcome(
+                    decision=GateDecision.QUARANTINED,
+                    emit_mode=EmitMode.BUFFERED_COMMIT,
+                    order_id=frame.order_id,
+                    cmd=frame.cmd.value,
+                    verdict=verdict,
+                    quarantine_ticket=ticket,
+                )
+
+            try:
+                committed = self._wal.commit_transfer_atomic(
+                    entry=entry,
+                    expected_policy_version=verdict.active_policy_version,
+                    expected_src_version=verdict.src_row_version,
+                    expected_dst_version=verdict.dst_row_version,
+                    mutate_mode=mutate_mode,
+                )
+            except WalLedgerError as exc:
+                return self._quarantine_request(
+                    frame=frame,
+                    session_id=session_id,
+                    session_policy_version=session_policy_version,
+                    reason_code=exc.code,
+                    detail=str(exc),
+                    excerpt=f"CMD={frame.cmd.value}; IDEM={frame.idempotency_key}",
+                    verdict=verdict,
+                )
+
+            if committed.status == DispatchStatus.COMMITTED:
+                decision = GateDecision.COMMITTED
+            else:
+                decision = GateDecision.IDEMPOTENT_REPLAY
+
             return GateOutcome(
-                decision=GateDecision.QUARANTINED,
+                decision=decision,
                 emit_mode=EmitMode.BUFFERED_COMMIT,
                 order_id=frame.order_id,
                 cmd=frame.cmd.value,
+                dispatch=committed,
                 verdict=verdict,
-                quarantine_ticket=ticket,
             )
 
-        if committed.status == DispatchStatus.COMMITTED:
-            self._wal.update_session_metrics(session_id, delta_committed=1)
-            decision = GateDecision.COMMITTED
-        else:
-            decision = GateDecision.IDEMPOTENT_REPLAY
+    def _shift_for_session(self, session_id: str) -> str:
+        record = self._wal.get_session(session_id)
+        return record.shift_name if record is not None else ""
 
+    def _quarantine_request(
+        self,
+        *,
+        frame: TransferCommandFrame,
+        session_id: str,
+        session_policy_version: int,
+        reason_code: str,
+        detail: str,
+        excerpt: str,
+        verdict=None,
+    ) -> GateOutcome:
+        ticket = self._quarantine.quarantine(
+            session_id=session_id,
+            order_id=frame.order_id,
+            reason_code=reason_code,
+            policy_version=session_policy_version,
+            byte_offset=frame.start_byte,
+            detail=detail,
+            raw_excerpt=excerpt,
+        )
         return GateOutcome(
-            decision=decision,
+            decision=GateDecision.QUARANTINED,
             emit_mode=EmitMode.BUFFERED_COMMIT,
             order_id=frame.order_id,
             cmd=frame.cmd.value,
-            dispatch=committed,
             verdict=verdict,
+            quarantine_ticket=ticket,
         )

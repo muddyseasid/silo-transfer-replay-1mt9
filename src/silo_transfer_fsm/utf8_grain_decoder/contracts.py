@@ -16,7 +16,7 @@ class Utf8AnomalyKind(str, Enum):
     TRUNCATED_EOF = "UTF8_TRUNCATED_EOF"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class DecodedCharSpan:
     """Single decoded Unicode codepoint paired with its exact source byte and char offsets."""
 
@@ -38,7 +38,7 @@ class DecodedCharSpan:
         }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Utf8DecodeAnomaly:
     """Diagnostic record emitted whenever malformed UTF-8 bytes are recovered."""
 

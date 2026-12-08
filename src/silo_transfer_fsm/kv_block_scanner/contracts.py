@@ -29,7 +29,7 @@ class LexErrorCode(str, Enum):
     UNEXPECTED_BRACE = "LEX_UNEXPECTED_BRACE"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class LexToken:
     kind: LexTokenKind
     key: str = ""

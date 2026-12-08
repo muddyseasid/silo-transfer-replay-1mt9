@@ -133,7 +133,13 @@ class SiloTransferCoordinator:
     ) -> None:
         self._config = config or load_default_config()
         rt = self._config["runtime"]
-        self._lock = threading.RLock()
+        # Registry lock guards the session pipeline/lock maps only. Each shift session has
+        # its own reentrant lock so independent shifts parse and feed concurrently; the
+        # gate's commit lock serializes the safety+commit critical section (see gate).
+        self._registry_lock = threading.RLock()
+        self._policy_lock = threading.RLock()
+        self._lifecycle_lock = threading.RLock()
+        self._session_locks: dict[str, threading.RLock] = {}
         self._wal = SiloScheduleWalService(db_path)
         self._wal.seed_defaults(self._config)
         self._ingestor = SiloFeedIngestorService(
@@ -174,8 +180,19 @@ class SiloTransferCoordinator:
         return self._quarantine
 
     def close(self) -> None:
-        with self._lock:
+        with self._lifecycle_lock:
             self._wal.close()
+
+    def _session_lock(self, session_id: str) -> threading.RLock:
+        lock = self._session_locks.get(session_id)
+        if lock is not None:
+            return lock
+        with self._registry_lock:
+            lock = self._session_locks.get(session_id)
+            if lock is None:
+                lock = threading.RLock()
+                self._session_locks[session_id] = lock
+            return lock
 
     def open_session(
         self,
@@ -184,18 +201,37 @@ class SiloTransferCoordinator:
         *,
         max_buffer_bytes: int | None = None,
     ) -> SessionChannelSnapshot:
-        with self._lock:
+        # Reconnect / re-bind with the same session id must preserve the stream pipeline and
+        # buffered bytes (a reconnect is not a new conversation); only a brand-new session
+        # gets fresh parser/FSM state. The ledger always records the current shift binding,
+        # while every dispatched receipt keeps the immutable shift_name snapshot taken at
+        # commit time so a handover can never re-attribute the old shift's receipts.
+        lock = self._session_lock(session_id)
+        with lock:
+            with self._registry_lock:
+                existing_pipe = self._pipelines.get(session_id)
+            if existing_pipe is not None:
+                active_ver = self._wal.get_active_policy().version
+                snap = self._ingestor.rebind_session_policy(
+                    session_id,
+                    active_ver,
+                    shift_name=shift_name,
+                )
+                return snap
+
             snap = self._ingestor.open_session(
                 session_id,
                 shift_name,
                 max_buffer_bytes=max_buffer_bytes,
             )
-            self._pipelines[session_id] = _SessionPipeline(session_id, self._lexer_cfg)
+            with self._registry_lock:
+                self._pipelines[session_id] = _SessionPipeline(session_id, self._lexer_cfg)
             self._quarantine.get_resyncer(session_id).reset()
             return snap
 
     def rebind_session(self, session_id: str) -> tuple[SessionChannelSnapshot, list[QuarantineTicket]]:
-        with self._lock:
+        lock = self._session_lock(session_id)
+        with lock:
             active_ver = self._wal.get_active_policy().version
             old_ver = self._ingestor.get_bound_policy_version(session_id)
             revoked = self._revoke_session_partial_frame(
@@ -217,7 +253,8 @@ class SiloTransferCoordinator:
         backpressure_policy: BackpressurePolicy = BackpressurePolicy.REJECT,
         auto_open: bool = False,
     ) -> FeedBatchResult:
-        with self._lock:
+        lock = self._session_lock(session_id)
+        with lock:
             if auto_open and session_id not in self._pipelines:
                 self.open_session(session_id)
             pipe = self._pipelines.get(session_id)
@@ -225,7 +262,7 @@ class SiloTransferCoordinator:
                 raise KeyError(f"Session '{session_id}' has not been opened")
 
             try:
-                receipt = self._ingestor.push_chunk(
+                receipt, drained = self._ingestor.ingest_chunk(
                     session_id,
                     chunk,
                     backpressure_policy=backpressure_policy,
@@ -242,7 +279,6 @@ class SiloTransferCoordinator:
                 )
                 raise
 
-            drained = self._ingestor.drain_chunk(session_id)
             resyncer = self._quarantine.get_resyncer(session_id)
             if resyncer.is_resyncing:
                 resync_res = resyncer.scan_chunk(drained)
@@ -270,6 +306,7 @@ class SiloTransferCoordinator:
                             evt,
                             session_id=session_id,
                             session_policy_version=receipt.bound_policy_version,
+                            shift_name=receipt.shift_name,
                         )
                     )
 
@@ -284,11 +321,13 @@ class SiloTransferCoordinator:
             )
 
     def flush_session(self, session_id: str) -> FeedBatchResult:
-        with self._lock:
+        lock = self._session_lock(session_id)
+        with lock:
             pipe = self._pipelines.get(session_id)
             if pipe is None:
                 raise KeyError(f"Session '{session_id}' has not been opened")
             bound_ver = self._ingestor.get_bound_policy_version(session_id)
+            shift_name = self._ingestor.get_shift_name(session_id)
             self._ingestor.flush_session_metrics(session_id)
             outcomes: list[GateOutcome] = []
             anomalies: list[Utf8DecodeAnomaly] = []
@@ -304,6 +343,7 @@ class SiloTransferCoordinator:
                             evt,
                             session_id=session_id,
                             session_policy_version=bound_ver,
+                            shift_name=shift_name,
                         )
                     )
 
@@ -314,6 +354,7 @@ class SiloTransferCoordinator:
                         evt,
                         session_id=session_id,
                         session_policy_version=bound_ver,
+                        shift_name=shift_name,
                     )
                 )
 
@@ -336,7 +377,7 @@ class SiloTransferCoordinator:
         forbidden_mix_pairs: list[list[str]] | tuple[tuple[str, str], ...],
         note: str = "",
     ) -> tuple[PolicyVersionSpec, list[QuarantineTicket]]:
-        with self._lock:
+        with self._policy_lock:
             old_ver = self._wal.get_active_policy().version
             new_policy = self._wal.publish_policy_version(
                 overload_margin_pct=overload_margin_pct,
@@ -349,7 +390,7 @@ class SiloTransferCoordinator:
             return new_policy, revoked
 
     def rollback_policy(self, target_version: int) -> tuple[PolicyVersionSpec, list[QuarantineTicket]]:
-        with self._lock:
+        with self._policy_lock:
             old_ver = self._wal.get_active_policy().version
             restored = self._wal.rollback_policy_version(target_version)
             revoked = self._propagate_policy_change(old_ver=old_ver, new_ver=restored.version)
@@ -375,23 +416,28 @@ class SiloTransferCoordinator:
         old_version: int,
         new_version: int,
     ) -> list[QuarantineTicket]:
-        pipe = self._pipelines.get(session_id)
-        if pipe is None:
-            return []
-        self._ingestor.clear_session_buffer(session_id)
-        evt = pipe.fsm.revoke_uncommitted(
-            old_policy_version=old_version,
-            new_policy_version=new_version,
-        )
-        if evt is None:
-            return []
-        pipe.scanner.reset()
-        outcome = self._gate.arbitrate(
-            evt,
-            session_id=session_id,
-            session_policy_version=old_version,
-        )
-        return [outcome.quarantine_ticket] if outcome.quarantine_ticket is not None else []
+        # Serialize against in-flight chunk processing for this exact session; RLock keeps
+        # the rebind path (which already holds the session lock) reentrant.
+        with self._session_lock(session_id):
+            with self._registry_lock:
+                pipe = self._pipelines.get(session_id)
+            if pipe is None:
+                return []
+            self._ingestor.clear_session_buffer(session_id)
+            evt = pipe.fsm.revoke_uncommitted(
+                old_policy_version=old_version,
+                new_policy_version=new_version,
+            )
+            if evt is None:
+                return []
+            pipe.scanner.reset()
+            outcome = self._gate.arbitrate(
+                evt,
+                session_id=session_id,
+                session_policy_version=old_version,
+                shift_name=self._ingestor.get_shift_name(session_id),
+            )
+            return [outcome.quarantine_ticket] if outcome.quarantine_ticket is not None else []
 
     def _build_batch_result(
         self,
@@ -404,7 +450,7 @@ class SiloTransferCoordinator:
         outcomes: list[GateOutcome],
         anomalies: list[Utf8DecodeAnomaly],
     ) -> FeedBatchResult:
-        active_ver = self._wal.get_active_policy().version
+        active_ver = self._wal.cached_active_policy_version()
         early_queries = tuple(
             o.query_result.to_dict()
             for o in outcomes
@@ -440,12 +486,135 @@ class SiloTransferCoordinator:
         silos: list[SiloBinState] = self._wal.list_silos()
         return [s.to_dict(overload_margin_pct=policy.overload_margin_pct) for s in silos]
 
-    def list_dispatches(self, limit: int = 100) -> list[dict[str, Any]]:
-        entries: list[DispatchLedgerEntry] = self._wal.list_dispatches(limit=limit)
+    def list_dispatches(
+        self,
+        limit: int = 100,
+        *,
+        session_id: str | None = None,
+        shift_name: str | None = None,
+    ) -> list[dict[str, Any]]:
+        entries: list[DispatchLedgerEntry] = self._wal.list_dispatches(
+            limit=limit,
+            session_id=session_id,
+            shift_name=shift_name,
+        )
         return [item.to_dict() for item in entries]
 
-    def list_quarantine(self, limit: int = 100) -> list[dict[str, Any]]:
+    def list_quarantine(
+        self,
+        limit: int = 100,
+        *,
+        session_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        if session_id is not None:
+            rows = self._wal.list_quarantine(limit=limit, session_id=session_id)
+            return [row.to_dict() for row in rows]
         return [ticket.to_dict() for ticket in self._quarantine.list_recent(limit=limit)]
+
+    # ------------------------------------------------------------------
+    # Receipt ownership adjudication and shift reconciliation
+    # ------------------------------------------------------------------
+
+    def list_session_receipts(self, session_id: str, limit: int = 200) -> dict[str, Any]:
+        """Adjudicate which ledger receipts a live/reconnected session may collect.
+
+        A session can only claim receipts whose owning ``session_id`` matches exactly;
+        receipts committed by another shift/session are never handed to it, even after a
+        reconnect that reuses a terminal. Old shifts keep full read-only reconciliation
+        access to their immutable ledger rows via :meth:`list_shift_receipts`.
+        """
+        session_record = self._wal.get_session(session_id)
+        receipts = [
+            entry.to_dict()
+            for entry in self._wal.list_dispatches(limit=limit, session_id=session_id)
+        ]
+        return {
+            "session_id": session_id,
+            "shift_name": session_record.shift_name if session_record is not None else "",
+            "session_known": session_record is not None,
+            "adjudicated": True,
+            "claim_rule": "dispatch.session_id == requesting_session_id",
+            "count": len(receipts),
+            "receipts": receipts,
+        }
+
+    def list_shift_receipts(self, shift_name: str, limit: int = 200) -> dict[str, Any]:
+        """Reconcile every receipt snapshotted under a shift name (across reconnects)."""
+        receipts = [
+            entry.to_dict()
+            for entry in self._wal.list_dispatches(limit=limit, shift_name=shift_name)
+        ]
+        session_ids = [
+            rec.session_id for rec in self._wal.list_shift_sessions() if rec.shift_name == shift_name
+        ]
+        quarantined = self._wal.list_quarantine(limit=limit, session_ids=session_ids)
+        return {
+            "shift_name": shift_name,
+            "adjudicated": True,
+            "claim_rule": "dispatch.shift_name == requesting_shift_name (immutable snapshot)",
+            "session_ids": session_ids,
+            "count": len(receipts),
+            "receipts": receipts,
+            "quarantine_count": len(quarantined),
+            "quarantined": [row.to_dict() for row in quarantined],
+        }
+
+    def claim_receipts(
+        self,
+        session_id: str,
+        dispatch_ids: list[str] | tuple[str, ...] | None = None,
+    ) -> dict[str, Any]:
+        """System-side claim adjudication for a reconnecting shift terminal.
+
+        With no ``dispatch_ids`` the session claims all receipts it owns. Explicit ids are
+        checked one by one: owned receipts are returned as the original ledger receipts;
+        foreign or unknown ids are reported under ``denied`` with the adjudication reason.
+        """
+        owned = self._wal.list_dispatches(limit=1000, session_id=session_id)
+        owned_by_id = {item.dispatch_id: item for item in owned}
+        requested = list(dispatch_ids) if dispatch_ids else [item.dispatch_id for item in owned]
+
+        claimed: list[dict[str, Any]] = []
+        denied: list[dict[str, Any]] = []
+        for dispatch_id in requested:
+            entry = owned_by_id.get(dispatch_id)
+            if entry is not None:
+                claimed.append(entry.to_dict())
+                continue
+            target = self._wal.get_dispatch(dispatch_id)
+            if target is None:
+                denied.append(
+                    {
+                        "dispatch_id": dispatch_id,
+                        "allowed": False,
+                        "reason": "RECEIPT_NOT_FOUND",
+                        "detail": "No dispatch receipt exists with this id in the ledger",
+                    }
+                )
+            else:
+                denied.append(
+                    {
+                        "dispatch_id": dispatch_id,
+                        "allowed": False,
+                        "reason": "RECEIPT_OWNED_BY_OTHER_SESSION",
+                        "detail": (
+                            f"Receipt belongs to session '{target.session_id}' "
+                            f"(shift '{target.shift_name}'); requesting session '{session_id}' "
+                            "cannot claim another shift's receipt"
+                        ),
+                        "owner_session_id": target.session_id,
+                        "owner_shift_name": target.shift_name,
+                    }
+                )
+        return {
+            "ok": True,
+            "session_id": session_id,
+            "adjudicated": True,
+            "claimed_count": len(claimed),
+            "denied_count": len(denied),
+            "claimed": claimed,
+            "denied": denied,
+        }
 
     def health(self) -> dict[str, Any]:
         snap = self._wal.health_snapshot()
