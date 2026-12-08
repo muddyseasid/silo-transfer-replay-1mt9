@@ -1,0 +1,77 @@
+{
+  "runtime": {
+    "max_session_buffer_bytes": 65536,
+    "compaction_threshold_bytes": 4096,
+    "max_payload_nesting_depth": 8,
+    "max_token_length": 4096,
+    "max_quarantine_excerpt_bytes": 256,
+    "default_http_host": "0.0.0.0",
+    "default_http_port": 8000
+  },
+  "default_policy": {
+    "version": 1,
+    "overload_margin_pct": 5.0,
+    "max_single_transfer_tons": 3000.0,
+    "note": "港口散粮仓群基准防混与料位安全策略 v1",
+    "allowed_conveyors": [
+      "BELT-01",
+      "BELT-02",
+      "BELT-03",
+      "ELEV-N1",
+      "ELEV-S2"
+    ],
+    "forbidden_mix_pairs": [
+      ["优质白小麦", "非转基因大豆"],
+      ["优质白小麦", "黄玉米"],
+      ["非转基因大豆", "转基因大豆"],
+      ["黄玉米", "转基因玉米"],
+      ["粳稻谷", "啤酒大麦"],
+      ["优质白小麦", "粳稻谷"],
+      ["有机黑豆", "普通黄豆"]
+    ]
+  },
+  "initial_silos": [
+    {
+      "silo_id": "S-01",
+      "grain_type": "优质白小麦",
+      "capacity_tons": 5000.0,
+      "current_tons": 3200.0,
+      "status": "ACTIVE"
+    },
+    {
+      "silo_id": "S-02",
+      "grain_type": "优质白小麦",
+      "capacity_tons": 5000.0,
+      "current_tons": 1800.0,
+      "status": "ACTIVE"
+    },
+    {
+      "silo_id": "S-03",
+      "grain_type": "非转基因大豆",
+      "capacity_tons": 4500.0,
+      "current_tons": 2900.0,
+      "status": "ACTIVE"
+    },
+    {
+      "silo_id": "S-04",
+      "grain_type": "",
+      "capacity_tons": 4000.0,
+      "current_tons": 0.0,
+      "status": "EMPTY"
+    },
+    {
+      "silo_id": "S-05",
+      "grain_type": "黄玉米",
+      "capacity_tons": 6000.0,
+      "current_tons": 5400.0,
+      "status": "ACTIVE"
+    },
+    {
+      "silo_id": "S-06",
+      "grain_type": "粳稻谷",
+      "capacity_tons": 3500.0,
+      "current_tons": 1200.0,
+      "status": "ACTIVE"
+    }
+  ]
+}

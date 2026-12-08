@@ -1,0 +1,14 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "silo-transfer-fsm"
+version = "1.0.0"
+description = "Incremental streaming parser and overload/mix-guard state machine for port grain silo transfer scheduling"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+silo-transfer-fsm = "silo_transfer_fsm.cli:main"
